@@ -1,0 +1,4 @@
+- insert:
+    - id: desktop-change-avatar
+      name: '@local/desktop-change-avatar'
+

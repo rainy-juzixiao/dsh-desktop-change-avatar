@@ -1,0 +1,53 @@
+{
+  "name": "@local/desktop-change-avatar",
+  "version": "1.0.0",
+  "description": "Use a locally stored avatar in DeepSeek Harness Desktop, whatever the cloud profile says.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rainy-juzixiao/dsh-desktop-change-avatar.git"
+  },
+  "homepage": "https://github.com/rainy-juzixiao/dsh-desktop-change-avatar#readme",
+  "bugs": {
+    "url": "https://github.com/rainy-juzixiao/dsh-desktop-change-avatar/issues"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "README.zh.md",
+    "VERIFICATION.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test",
+    "validate": "node scripts/validate.mjs"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings-general"
+      ]
+    }
+  }
+}
+
