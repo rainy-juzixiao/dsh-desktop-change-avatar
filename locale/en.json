@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Local avatar",
+    "description": "Use a picture stored on this computer as your DSH Desktop account avatar. Open the account menu → Settings → Local avatar to choose, preview, save, or remove it. While a local avatar is set, cloud avatar changes and profile read failures do not replace the picture; sign-in, name, balance, and cloud requests still follow DSH. Images are center-cropped to a 256 × 256 PNG, stored locally in DSH_HOME, and never uploaded by this plugin."
+  }
+}
+
