@@ -145,9 +145,24 @@ test('AvatarStore recovers from missing and corrupt documents without crashing a
 })
 
 test('resolveStatePath honours DSH_HOME and an explicit storage directory', () => {
-  assert.equal(resolveStatePath({}, { DSH_HOME: 'C:\\dsh-home' }, 'C:\\Users\\ignored'), path.join('C:\\dsh-home', 'storages', 'desktop-change-avatar', 'state.json'))
-  assert.equal(resolveStatePath({ storageDir: 'C:\\avatar-data' }, {}, 'C:\\Users\\ignored'), path.join('C:\\avatar-data', 'state.json'))
-  assert.equal(resolveStatePath({}, {}, 'C:\\Users\\fallback'), path.join('C:\\Users\\fallback', '.dsh', 'storages', 'desktop-change-avatar', 'state.json'))
+  // Build every fixture with the host platform's path rules. Windows drive
+  // letters are not portable inputs: on Linux a string like "C:\\data" is a
+  // relative filename, not an absolute path.
+  const fakeHome = path.resolve('dsh-home-fixture')
+  const explicitDir = path.resolve('avatar-data-fixture')
+  const fallbackHome = path.resolve('fallback-home-fixture')
+
+  assert.equal(resolveStatePath({}, { DSH_HOME: fakeHome }, fallbackHome), path.join(fakeHome, 'storages', 'desktop-change-avatar', 'state.json'))
+  assert.equal(resolveStatePath({}, { DSH_HOME: `  ${fakeHome}  ` }, fallbackHome), path.join(fakeHome, 'storages', 'desktop-change-avatar', 'state.json'))
+  assert.equal(resolveStatePath({ storageDir: explicitDir }, {}, fallbackHome), path.join(explicitDir, 'state.json'))
+  assert.equal(resolveStatePath({ storageDir: `  ${explicitDir}  ` }, {}, fallbackHome), path.join(explicitDir, 'state.json'))
+  assert.equal(resolveStatePath({ storageDir: 'avatar-data-relative' }, {}, fallbackHome), path.join(path.resolve('avatar-data-relative'), 'state.json'))
+  assert.equal(resolveStatePath({}, {}, fallbackHome), path.join(fallbackHome, '.dsh', 'storages', 'desktop-change-avatar', 'state.json'))
+
+  if (process.platform === 'win32') {
+    assert.equal(resolveStatePath({ storageDir: 'C:\\avatar-data' }, {}, fallbackHome), path.join('C:\\avatar-data', 'state.json'))
+    assert.equal(resolveStatePath({}, { DSH_HOME: 'C:\\dsh-home' }, fallbackHome), path.join('C:\\dsh-home', 'storages', 'desktop-change-avatar', 'state.json'))
+  }
 })
 
 test('applyLocalAvatarToProfile replaces only avatarUrl and survives cloud changes or a failed read', () => {
