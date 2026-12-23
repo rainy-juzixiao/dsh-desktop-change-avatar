@@ -57,6 +57,11 @@ assert(client.includes("ctx.slots.inject('settings.section'"), 'client must regi
 assert(client.includes("id: SECTION_ID"), 'client section id must stay shared with its icon')
 assert(client.includes("if (!('dshDesktop' in globalThis)) return"), 'client UI must be desktop-only')
 assert(!/document\.body|document\.querySelector|innerHTML|outerHTML|appendChild\(/.test(client), 'client must not mutate DOM outside its component')
+assert(client.includes("window.addEventListener('keydown', onKeyDown, true)"), 'restore confirmation must handle Escape in the capture phase')
+assert(/autoFocus:\s*true[^\n]*onClick:\s*cancelRemove/.test(client), 'restore confirmation must initially focus Cancel')
+assert(!/autoFocus:\s*true[^\n]*onClick:\s*remove/.test(client), 'restore confirmation must not initially focus the destructive action')
+assert(client.includes("'aria-describedby': REMOVE_WARNING_ID") && client.includes("'aria-labelledby': REMOVE_TITLE_ID"), 'restore confirmation must associate its title and warning')
+assert(client.includes('ref: feedbackRef') && client.includes('tabIndex: -1'), 'feedback must be focusable for status announcements')
 new vm.Script(client, { filename: 'client.js' })
 
 function readDictionary(name, nextName) {
@@ -92,4 +97,3 @@ assert(!/eval\(|new Function\(/.test(host), 'host must not evaluate input')
 assert(!/password|authorization:/i.test(host), 'host must not handle account credentials')
 
 console.log(`validation OK: ${enKeys.length} UI strings in each locale, icon ${Buffer.byteLength(icon)} bytes, ${pkg.files.length} package file patterns`)
-

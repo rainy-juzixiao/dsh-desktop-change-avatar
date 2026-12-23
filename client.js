@@ -22,6 +22,8 @@ window.__ModuleLoader__.load({
     const ACCEPT = 'image/png,image/jpeg,image/webp,image/gif,image/bmp,image/x-ms-bmp,image/avif,.png,.jpg,.jpeg,.webp,.gif,.bmp,.avif'
     const ALLOWED_TYPES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif', 'image/bmp', 'image/x-ms-bmp', 'image/avif'])
     const ALLOWED_EXTENSION = /\.(png|jpe?g|webp|gif|bmp|avif)$/i
+    const REMOVE_TITLE_ID = 'desktop-change-avatar-remove-title'
+    const REMOVE_WARNING_ID = 'desktop-change-avatar-remove-warning'
 
     const en = {
       nav: 'Local avatar',
@@ -63,9 +65,8 @@ window.__ModuleLoader__.load({
       invalidRequest: 'The local avatar request was rejected. Try again.',
       hint: 'PNG, JPEG, WebP, GIF, BMP or AVIF · up to 12 MB · center-cropped to a square 256 × 256 PNG',
       privacy: 'The picture stays in this computer’s DSH data folder. It is never uploaded to the cloud.',
-      scopeNote: 'Only the account avatar picture is replaced. Sign-in, name, balance and cloud requests still belong to DSH.',
+      scopeNote: 'Used only in this Desktop app; it does not change cloud data or avatars set on other devices. GIFs use the first frame; the picture appears in the signed-in account avatar.',
       previewAlt: 'Preview of the local avatar',
-      removeError: 'Could not restore the cloud avatar. Try again.',
     }
 
     const zh = {
@@ -108,9 +109,8 @@ window.__ModuleLoader__.load({
       invalidRequest: '本地头像请求被拒绝，请重试。',
       hint: '支持 PNG、JPEG、WebP、GIF、BMP 或 AVIF · 最大 12 MB · 居中裁切为 256 × 256 的正方形 PNG',
       privacy: '图片仅保存在本机 DSH 数据目录中，不会上传到云端。',
-      scopeNote: '只替换账号头像图片；登录状态、名称、余额与云端请求仍由 DSH 管理。',
+      scopeNote: '仅用于此桌面端；不会修改云端资料或其他设备上的头像。GIF 仅使用首帧，图片显示在已登录账号的头像位置。',
       previewAlt: '本地头像预览',
-      removeError: '恢复云端头像失败，请重试。',
     }
 
     const CSS = `
@@ -132,12 +132,12 @@ window.__ModuleLoader__.load({
 .dca-meta, .dca-hint, .dca-note, .dca-empty-body { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
 .dca-empty-body { font-size: 13px; line-height: 20px; }
 .dca-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
-.dca-btn { appearance: none; display: inline-flex; align-items: center; justify-content: center; min-height: 32px; padding: 5px 12px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: 8px; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; line-height: 20px; white-space: nowrap; cursor: pointer; box-sizing: border-box; }
+.dca-btn { appearance: none; display: inline-flex; align-items: center; justify-content: center; min-height: 36px; padding: 0 14px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: 8px; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 14px; line-height: 22px; white-space: nowrap; cursor: pointer; box-sizing: border-box; }
 .dca-btn:hover:not(:disabled) { background: var(--dsw-alias-bg-layer-1); }
 .dca-btn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
 .dca-btn:disabled { opacity: 0.55; cursor: default; }
-.dca-btn-primary { border-color: transparent; background: var(--dsw-alias-brand-primary); color: var(--dsw-alias-label-primary-foreground, var(--dsw-alias-bg-layer-1)); font-weight: 500; }
-.dca-btn-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 88%, var(--dsw-alias-label-primary)); }
+.dca-btn-primary { border-color: transparent; background: var(--dsw-alias-button-primary-fill, var(--dsw-alias-brand-primary)); color: var(--dsw-alias-label-primary-foreground, var(--dsw-alias-bg-layer-1)); font-weight: 500; }
+.dca-btn-primary:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover, var(--dsw-alias-brand-primary)); }
 .dca-btn-danger { border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 55%, transparent); color: var(--dsw-alias-state-error-primary); }
 .dca-btn-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent); }
 .dca-feedback { margin: 0; padding: 9px 12px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
@@ -341,6 +341,14 @@ window.__ModuleLoader__.load({
       const [confirmRemove, setConfirmRemove] = useState(false)
       const [reloadKey, setReloadKey] = useState(0)
       const inputRef = useRef(null)
+      const chooseButtonRef = useRef(null)
+      const restoreButtonRef = useRef(null)
+      const feedbackRef = useRef(null)
+
+      const cancelRemove = () => {
+        setConfirmRemove(false)
+        restoreButtonRef.current?.focus()
+      }
 
       useEffect(() => {
         let cancelled = false
@@ -358,11 +366,21 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (!confirmRemove) return undefined
         const onKeyDown = (event) => {
-          if (event.key === 'Escape') setConfirmRemove(false)
+          if (event.key !== 'Escape' || event.isComposing) return
+          // The Settings modal also listens for Escape on the document. Handling
+          // it in the capture phase keeps this Escape local to the confirmation.
+          event.preventDefault()
+          event.stopPropagation()
+          event.stopImmediatePropagation?.()
+          cancelRemove()
         }
-        window.addEventListener('keydown', onKeyDown)
-        return () => window.removeEventListener('keydown', onKeyDown)
+        window.addEventListener('keydown', onKeyDown, true)
+        return () => window.removeEventListener('keydown', onKeyDown, true)
       }, [confirmRemove])
+
+      useEffect(() => {
+        if (feedback !== null) feedbackRef.current?.focus()
+      }, [feedback])
 
       const chooseFile = () => {
         if (busy !== null) return
@@ -398,15 +416,15 @@ window.__ModuleLoader__.load({
             body: JSON.stringify({ dataUrl: draft.dataUrl, fileName: draft.fileName }),
           })
           if (!payload.avatar) throw clientError('invalid-response', 'The service returned no saved avatar')
-          setAvatar(payload.avatar)
-          setDraft(null)
-          setConfirmRemove(false)
           const observed = payload.liveUpdate
             ? await waitForDiagnosticChange(payload.baseline, 'applied')
             : false
+          setAvatar(payload.avatar)
+          setDraft(null)
+          setConfirmRemove(false)
           setFeedback({ kind: 'success', key: observed ? 'saved' : 'savedRefresh' })
         } catch (error) {
-          setFeedback({ kind: 'error', key: errorKey(error, 'saveFailed'), detail: typeof error?.code === 'string' ? error.code : undefined })
+          setFeedback({ kind: 'error', key: errorKey(error, 'saveFailed') })
         } finally {
           setBusy(null)
         }
@@ -417,6 +435,7 @@ window.__ModuleLoader__.load({
         setDraft(null)
         setFeedback(null)
         setConfirmRemove(false)
+        setTimeout(() => chooseButtonRef.current?.focus(), 0)
       }
 
       const remove = async () => {
@@ -425,15 +444,15 @@ window.__ModuleLoader__.load({
         setFeedback(null)
         try {
           const payload = await api('avatar', { method: 'DELETE' })
-          setAvatar(null)
-          setDraft(null)
-          setConfirmRemove(false)
           const observed = payload.liveUpdate
             ? await waitForDiagnosticChange(payload.baseline, 'calls')
             : false
+          setAvatar(null)
+          setDraft(null)
+          setConfirmRemove(false)
           setFeedback({ kind: 'success', key: observed ? 'removed' : 'removedRefresh' })
         } catch (error) {
-          setFeedback({ kind: 'error', key: errorKey(error, 'removeFailed'), detail: typeof error?.code === 'string' ? error.code : undefined })
+          setFeedback({ kind: 'error', key: errorKey(error, 'removeFailed') })
           setConfirmRemove(false)
         } finally {
           setBusy(null)
@@ -482,6 +501,7 @@ window.__ModuleLoader__.load({
 
                     h('div', { className: 'dca-actions' },
                       h('button', {
+                        ref: chooseButtonRef,
                         type: 'button',
                         className: shown ? 'dca-btn' : 'dca-btn dca-btn-primary',
                         disabled,
@@ -496,6 +516,7 @@ window.__ModuleLoader__.load({
                         : null,
                       !isDraft && avatar
                         ? h('button', {
+                            ref: restoreButtonRef,
                             type: 'button',
                             className: 'dca-btn dca-btn-danger',
                             disabled,
@@ -526,18 +547,16 @@ window.__ModuleLoader__.load({
                     })))),
 
         confirmRemove
-          ? h('div', { className: 'dca-confirm', role: 'group', 'aria-label': translate('confirmRemoveTitle') },
-              h('p', { className: 'dca-confirm-title' }, translate('confirmRemoveTitle')),
-              h('p', { className: 'dca-meta' }, translate('confirmRemoveBody')),
+          ? h('div', { className: 'dca-confirm', role: 'group', 'aria-labelledby': REMOVE_TITLE_ID, 'aria-describedby': REMOVE_WARNING_ID },
+              h('p', { className: 'dca-confirm-title', id: REMOVE_TITLE_ID }, translate('confirmRemoveTitle')),
+              h('p', { className: 'dca-meta', id: REMOVE_WARNING_ID }, translate('confirmRemoveBody')),
               h('div', { className: 'dca-actions' },
-                h('button', { type: 'button', className: 'dca-btn dca-btn-danger', autoFocus: true, disabled, onClick: remove }, translate('confirmRemove')),
-                h('button', { type: 'button', className: 'dca-btn', disabled, onClick: () => setConfirmRemove(false) }, translate('cancel'))))
+                h('button', { type: 'button', className: 'dca-btn dca-btn-danger', disabled, 'aria-describedby': REMOVE_WARNING_ID, onClick: remove }, translate('confirmRemove')),
+                h('button', { type: 'button', className: 'dca-btn', autoFocus: true, disabled, 'aria-describedby': REMOVE_WARNING_ID, onClick: cancelRemove }, translate('cancel'))))
           : null,
 
         feedback && status === 'ready'
-          ? h('p', { className: 'dca-feedback', 'data-kind': feedback.kind, role: feedback.kind === 'error' ? 'alert' : 'status' },
-              translate(feedback.key),
-              feedback.detail ? h('span', { className: 'dca-error-detail' }, ` (${feedback.detail})`) : null)
+          ? h('p', { ref: feedbackRef, className: 'dca-feedback', 'data-kind': feedback.kind, role: feedback.kind === 'error' ? 'alert' : 'status', tabIndex: -1 }, translate(feedback.key))
           : null,
 
         h('div', { className: 'dca-notice-stack' },
