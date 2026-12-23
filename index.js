@@ -287,7 +287,7 @@ export function applyLocalAvatarToProfile(result, dataUrl) {
  * DSH has no avatar provider extension point; this is the narrow data-level seam
  * used instead of restyling another plugin's rendered DOM.
  */
-export function installAccountAvatarOverride(ctx, getDataUrl, logger = console) {
+export function installAccountAvatarOverride(ctx, getDataUrl, logger = console, stats = undefined) {
   const account = ctx.get('deepseekAccount')
   if (account === undefined || account === null || typeof account.getProfile !== 'function') {
     logger.warn?.('desktop-change-avatar: deepseekAccount.getProfile is unavailable; the local API stays active')
@@ -297,17 +297,23 @@ export function installAccountAvatarOverride(ctx, getDataUrl, logger = console) 
   let active = true
   async function getProfile(client) {
     const result = await original.call(this, client)
+    if (stats !== undefined) stats.calls += 1
     if (!active) return result
-    return applyLocalAvatarToProfile(result, getDataUrl())
+    const dataUrl = getDataUrl()
+    const replaced = applyLocalAvatarToProfile(result, dataUrl)
+    if (stats !== undefined && typeof dataUrl === 'string' && dataUrl !== '' && replaced !== result) stats.applied += 1
+    return replaced
   }
   try {
     account.getProfile = getProfile
+    if (stats !== undefined) stats.installed = true
   } catch (error) {
     logger.warn?.(`desktop-change-avatar: could not install the account override: ${error?.message ?? error}`)
     return () => {}
   }
   return () => {
     active = false
+    if (stats !== undefined) stats.installed = false
     if (account.getProfile === getProfile) {
       try {
         account.getProfile = original
@@ -392,13 +398,27 @@ async function readJson(request) {
  * Build the two authenticated same-origin resources used by the Settings page.
  * @param {{ store: AvatarStore, notify: () => boolean, logger?: Console }} options
  */
-export function createAvatarApi({ store, notify = () => false, logger = console }) {
+export function createAvatarApi({ store, notify = () => false, logger = console, diagnostics = undefined }) {
+  const diagnosticSnapshot = () => {
+    if (typeof diagnostics !== 'function') return null
+    try {
+      const value = diagnostics()
+      if (value === null || typeof value !== 'object') return null
+      return {
+        installed: value.installed === true,
+        calls: Number.isFinite(value.calls) ? value.calls : 0,
+        applied: Number.isFinite(value.applied) ? value.applied : 0,
+      }
+    } catch {
+      return null
+    }
+  }
   const state = {
     async resource(request) {
       if (request.method !== 'GET' && request.method !== 'HEAD') {
         return json(405, { error: { code: 'method-not-allowed', message: 'Use GET for avatar state' } }, { allow: 'GET, HEAD' })
       }
-      return json(200, { avatar: store.avatar })
+      return json(200, { avatar: store.avatar, diagnostics: diagnosticSnapshot() })
     },
   }
   const avatar = {
@@ -408,18 +428,20 @@ export function createAvatarApi({ store, notify = () => false, logger = console 
           assertSameOrigin(request)
           const body = await readJson(request)
           const next = await store.setAvatar(body)
+          const baseline = diagnosticSnapshot()
           let liveUpdate = false
           try {
             liveUpdate = notify() === true
           } catch (error) {
             logger.warn?.(`desktop-change-avatar: account refresh notification failed: ${error?.message ?? error}`)
           }
-          return json(200, { avatar: next.avatar, liveUpdate })
+          return json(200, { avatar: next.avatar, liveUpdate, baseline })
         }
         if (request.method === 'DELETE') {
           assertSameOrigin(request)
           const hadAvatar = store.avatar !== null
           const next = await store.clearAvatar()
+          const baseline = diagnosticSnapshot()
           let liveUpdate = false
           if (hadAvatar) {
             try {
@@ -428,7 +450,7 @@ export function createAvatarApi({ store, notify = () => false, logger = console 
               logger.warn?.(`desktop-change-avatar: account refresh notification failed: ${error?.message ?? error}`)
             }
           }
-          return json(200, { avatar: next.avatar, liveUpdate })
+          return json(200, { avatar: next.avatar, liveUpdate, baseline })
         }
         return json(405, { error: { code: 'method-not-allowed', message: 'Use POST or DELETE for the local avatar' } }, { allow: 'POST, DELETE' })
       } catch (error) {
@@ -440,6 +462,78 @@ export function createAvatarApi({ store, notify = () => false, logger = console 
     },
   }
   return { state, avatar }
+}
+
+/**
+ * Adapt one Fetch-style resource to DSH's Node request handler shape.
+ *
+ * DSH's `resource` routes accept only GET and HEAD and construct a bodyless
+ * Request (see dsh-host-webserver `serveResource`). Avatar changes need POST
+ * and DELETE with a JSON body, so those routes use `handler` instead. This
+ * adapter reads the Node body within the same limit as the Web handler and
+ * hands a real Request to the validated `createAvatarApi` resource.
+ */
+export function createNodeRouteHandler(resource, logger = console) {
+  return async function handleNodeRequest(req, res) {
+    try {
+      const method = typeof req.method === 'string' ? req.method : 'GET'
+      const host = typeof req.headers?.host === 'string' && req.headers.host !== ''
+        ? req.headers.host
+        : '127.0.0.1'
+      let url
+      try {
+        url = new URL(req.url ?? '/', `http://${host}`)
+      } catch {
+        res.writeHead(400, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        res.end(JSON.stringify({ error: { code: 'invalid-request', message: 'The request URL is invalid' } }))
+        return
+      }
+      const headers = new Headers()
+      for (const [name, raw] of Object.entries(req.headers ?? {})) {
+        if (raw === undefined) continue
+        for (const value of Array.isArray(raw) ? raw : [raw]) headers.append(name, String(value))
+      }
+      let body
+      if (method !== 'GET' && method !== 'HEAD') {
+        const declared = Number(headers.get('content-length'))
+        if (Number.isFinite(declared) && declared > MAX_REQUEST_BYTES) {
+          req.resume?.()
+          res.writeHead(413, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(JSON.stringify({ error: { code: 'file-too-large', message: 'The request is too large' } }))
+          return
+        }
+        const chunks = []
+        let total = 0
+        for await (const chunk of req) {
+          const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          total += bytes.length
+          if (total > MAX_REQUEST_BYTES) {
+            req.resume?.()
+            res.writeHead(413, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+            res.end(JSON.stringify({ error: { code: 'file-too-large', message: 'The request is too large' } }))
+            return
+          }
+          chunks.push(bytes)
+        }
+        if (total > 0) body = Buffer.concat(chunks)
+      }
+      const request = new Request(url, { method, headers, body })
+      const response = await resource(request)
+      res.statusCode = response.status
+      response.headers.forEach((value, name) => res.setHeader(name, value))
+      res.end(Buffer.from(await response.arrayBuffer()))
+    } catch (error) {
+      logger.warn?.(`desktop-change-avatar: route adapter failed: ${error?.message ?? error}`)
+      if (!res.headersSent) {
+        res.statusCode = 500
+        res.setHeader('content-type', 'application/json; charset=utf-8')
+        res.setHeader('cache-control', 'no-store')
+        res.end(JSON.stringify({ error: { code: 'storage-failed', message: 'The local avatar could not be changed' } }))
+      } else {
+        res.end()
+      }
+    }
+  }
 }
 
 function notifyAccountPresentation(ctx, logger) {
@@ -462,7 +556,8 @@ export async function apply(ctx, config = {}) {
   const store = new AvatarStore(resolveStatePath(config), { logger })
   await store.load()
   const notify = () => notifyAccountPresentation(ctx, logger)
-  const api = createAvatarApi({ store, notify, logger })
+  const overrideStats = { installed: false, calls: 0, applied: 0 }
+  const api = createAvatarApi({ store, notify, logger, diagnostics: () => overrideStats })
 
   ctx.effect(() => {
     const disposers = []
@@ -477,7 +572,8 @@ export async function apply(ctx, config = {}) {
         kind: 'exact',
         path: `${ROUTE_PREFIX}/avatar`,
         auth: 'required',
-        resource: api.avatar.resource,
+        // Resource routes accept GET/HEAD only; body-bearing changes need a Node handler.
+        handler: createNodeRouteHandler(api.avatar.resource, logger),
       }))
     } catch (error) {
       for (const dispose of disposers.reverse()) dispose()
@@ -490,6 +586,6 @@ export async function apply(ctx, config = {}) {
     }
   }, 'desktop-change-avatar: local API')
 
-  const restore = installAccountAvatarOverride(ctx, () => store.avatar?.dataUrl ?? null, logger)
+  const restore = installAccountAvatarOverride(ctx, () => store.avatar?.dataUrl ?? null, logger, overrideStats)
   ctx.effect(() => restore, 'desktop-change-avatar: account profile override')
 }

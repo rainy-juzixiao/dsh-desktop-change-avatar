@@ -207,7 +207,9 @@ window.__ModuleLoader__.load({
         const code = payload && payload.error && typeof payload.error.code === 'string'
           ? payload.error.code
           : 'request-failed'
-        throw clientError(code, payload && payload.error && payload.error.message)
+        const error = clientError(code, payload && payload.error && payload.error.message)
+        error.status = response.status
+        throw error
       }
       if (!payload || typeof payload !== 'object') throw clientError('invalid-response', 'The local avatar service returned no JSON')
       return payload
@@ -293,6 +295,21 @@ window.__ModuleLoader__.load({
       if (bytes < 1024) return `${bytes} B`
       if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
       return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+    }
+
+    async function waitForDiagnosticChange(baseline, field) {
+      if (!baseline || !Number.isFinite(baseline[field])) return false
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 200))
+        try {
+          const current = await api('state')
+          const diagnostics = current.diagnostics
+          if (diagnostics && Number.isFinite(diagnostics[field]) && diagnostics[field] > baseline[field]) return true
+        } catch {
+          // Keep the saved file and let the next attempt report whether Desktop refreshed.
+        }
+      }
+      return false
     }
 
     function PortraitIcon({ size = 44 }) {
@@ -384,9 +401,12 @@ window.__ModuleLoader__.load({
           setAvatar(payload.avatar)
           setDraft(null)
           setConfirmRemove(false)
-          setFeedback({ kind: 'success', key: payload.liveUpdate ? 'saved' : 'savedRefresh' })
+          const observed = payload.liveUpdate
+            ? await waitForDiagnosticChange(payload.baseline, 'applied')
+            : false
+          setFeedback({ kind: 'success', key: observed ? 'saved' : 'savedRefresh' })
         } catch (error) {
-          setFeedback({ kind: 'error', key: errorKey(error, 'saveFailed') })
+          setFeedback({ kind: 'error', key: errorKey(error, 'saveFailed'), detail: typeof error?.code === 'string' ? error.code : undefined })
         } finally {
           setBusy(null)
         }
@@ -408,9 +428,12 @@ window.__ModuleLoader__.load({
           setAvatar(null)
           setDraft(null)
           setConfirmRemove(false)
-          setFeedback({ kind: 'success', key: payload.liveUpdate ? 'removed' : 'removedRefresh' })
+          const observed = payload.liveUpdate
+            ? await waitForDiagnosticChange(payload.baseline, 'calls')
+            : false
+          setFeedback({ kind: 'success', key: observed ? 'removed' : 'removedRefresh' })
         } catch (error) {
-          setFeedback({ kind: 'error', key: errorKey(error, 'removeFailed') })
+          setFeedback({ kind: 'error', key: errorKey(error, 'removeFailed'), detail: typeof error?.code === 'string' ? error.code : undefined })
           setConfirmRemove(false)
         } finally {
           setBusy(null)
@@ -512,7 +535,9 @@ window.__ModuleLoader__.load({
           : null,
 
         feedback && status === 'ready'
-          ? h('p', { className: 'dca-feedback', 'data-kind': feedback.kind, role: feedback.kind === 'error' ? 'alert' : 'status' }, translate(feedback.key))
+          ? h('p', { className: 'dca-feedback', 'data-kind': feedback.kind, role: feedback.kind === 'error' ? 'alert' : 'status' },
+              translate(feedback.key),
+              feedback.detail ? h('span', { className: 'dca-error-detail' }, ` (${feedback.detail})`) : null)
           : null,
 
         h('div', { className: 'dca-notice-stack' },

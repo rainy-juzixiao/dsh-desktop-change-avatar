@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { Readable } from 'node:stream'
 import test from 'node:test'
 
 import {
@@ -11,6 +12,7 @@ import {
   MAX_REQUEST_BYTES,
   applyLocalAvatarToProfile,
   createAvatarApi,
+  createNodeRouteHandler,
   installAccountAvatarOverride,
   normalizeFileName,
   normalizeStoredState,
@@ -175,14 +177,20 @@ test('installAccountAvatarOverride wraps getProfile and restores the original me
   const original = account.getProfile
   const ctx = { get: (name) => name === 'deepseekAccount' ? account : undefined }
   const local = pngDataUrl()
-  const restore = installAccountAvatarOverride(ctx, () => local, silentLogger())
+  const stats = { installed: false, calls: 0, applied: 0 }
+  const restore = installAccountAvatarOverride(ctx, () => local, silentLogger(), stats)
   assert.notEqual(account.getProfile, original)
+  assert.equal(stats.installed, true)
   const result = await account.getProfile({})
   assert.equal(result.value.avatarUrl, local)
   assert.equal(result.value.name, 'Rainy')
+  assert.equal(stats.calls, 1)
+  assert.equal(stats.applied, 1)
   restore()
+  assert.equal(stats.installed, false)
   assert.equal(account.getProfile, original)
   assert.equal((await account.getProfile({})).value.avatarUrl, 'https://cloud.test/a.png')
+  assert.equal(stats.calls, 1)
 })
 
 function jsonRequest(method, body, headers = {}) {
@@ -202,7 +210,7 @@ test('avatar API reads, saves, removes and asks the account view to refresh', as
   const stateRequest = new Request('http://127.0.0.1:1234/__desktop_change_avatar__/state')
   let response = await api.state.resource(stateRequest)
   assert.equal(response.status, 200)
-  assert.deepEqual(await response.json(), { avatar: null })
+  assert.deepEqual(await response.json(), { avatar: null, diagnostics: null })
 
   const dataUrl = pngDataUrl()
   response = await api.avatar.resource(jsonRequest('POST', { dataUrl, fileName: 'my avatar.png' }))
@@ -211,6 +219,7 @@ test('avatar API reads, saves, removes and asks the account view to refresh', as
   assert.equal(payload.avatar.fileName, 'my avatar.png')
   assert.equal(payload.avatar.width, 256)
   assert.equal(payload.liveUpdate, true)
+  assert.equal(payload.baseline, null)
   assert.equal(notified, 1)
 
   response = await api.state.resource(stateRequest)
@@ -270,3 +279,135 @@ test('avatar API preserves state and reports storage-failed when persistence thr
   assert.equal(store.avatar, null)
 })
 
+class NodeResponse {
+  constructor() {
+    this.statusCode = 200
+    this.headers = {}
+    this.chunks = []
+    this.headersSent = false
+  }
+
+  setHeader(name, value) {
+    this.headers[name.toLowerCase()] = value
+  }
+
+  writeHead(status, headers = {}) {
+    this.statusCode = status
+    for (const [name, value] of Object.entries(headers)) this.setHeader(name, value)
+    this.headersSent = true
+    return this
+  }
+
+  end(chunk) {
+    if (chunk !== undefined) this.chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+    this.headersSent = true
+    return this
+  }
+
+  get text() {
+    return Buffer.concat(this.chunks).toString('utf8')
+  }
+}
+
+function nodeRequest({ method = 'POST', url = '/__desktop_change_avatar__/avatar', headers = {}, body = [] } = {}) {
+  const chunks = Array.isArray(body) ? body : body === undefined ? [] : [body]
+  const req = Readable.from(chunks.map((chunk) => Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
+  req.method = method
+  req.url = url
+  req.headers = { host: '127.0.0.1:1234', ...headers }
+  return req
+}
+
+test('Node handler adapter carries a JSON POST body into the same validated avatar API', async (t) => {
+  const directory = await withTempDir(t)
+  const store = new AvatarStore(path.join(directory, 'state.json'), { logger: silentLogger() })
+  await store.load()
+  let notified = 0
+  const api = createAvatarApi({ store, notify: () => { notified += 1; return true }, logger: silentLogger() })
+  const handler = createNodeRouteHandler(api.avatar.resource, silentLogger())
+  const dataUrl = pngDataUrl()
+  const body = JSON.stringify({ dataUrl, fileName: 'adapter.png' })
+  const req = nodeRequest({
+    headers: {
+      'content-type': 'application/json',
+      'content-length': String(Buffer.byteLength(body)),
+      origin: 'http://127.0.0.1:1234',
+      'sec-fetch-site': 'same-origin',
+    },
+    body,
+  })
+  const res = new NodeResponse()
+  await handler(req, res)
+  assert.equal(res.statusCode, 200)
+  assert.equal(res.headers['content-type'], 'application/json; charset=utf-8')
+  assert.equal(res.headers['cache-control'], 'no-store')
+  const payload = JSON.parse(res.text)
+  assert.equal(payload.avatar.fileName, 'adapter.png')
+  assert.equal(payload.avatar.dataUrl, dataUrl)
+  assert.equal(payload.liveUpdate, true)
+  assert.equal(store.avatar.fileName, 'adapter.png')
+  assert.equal(notified, 1)
+
+  const delReq = nodeRequest({
+    method: 'DELETE',
+    headers: { origin: 'http://127.0.0.1:1234', 'sec-fetch-site': 'same-origin' },
+  })
+  const delRes = new NodeResponse()
+  await handler(delReq, delRes)
+  assert.equal(delRes.statusCode, 200)
+  assert.equal(JSON.parse(delRes.text).avatar, null)
+  assert.equal(store.avatar, null)
+})
+
+test('avatar API reports bounded override diagnostics and returns a pre-notify baseline', async (t) => {
+  const directory = await withTempDir(t)
+  const store = new AvatarStore(path.join(directory, 'state.json'), { logger: silentLogger() })
+  await store.load()
+  const stats = { installed: true, calls: 4, applied: 2, privateValue: 'must not leak' }
+  const api = createAvatarApi({
+    store,
+    notify: () => { stats.calls += 1; stats.applied += 1; return true },
+    logger: silentLogger(),
+    diagnostics: () => stats,
+  })
+  let response = await api.state.resource(new Request('http://127.0.0.1:1234/__desktop_change_avatar__/state'))
+  assert.deepEqual((await response.json()).diagnostics, { installed: true, calls: 4, applied: 2 })
+  response = await api.avatar.resource(jsonRequest('POST', { dataUrl: pngDataUrl(), fileName: 'stats.png' }))
+  const payload = await response.json()
+  assert.deepEqual(payload.baseline, { installed: true, calls: 4, applied: 2 })
+  assert.equal(payload.liveUpdate, true)
+  assert.equal(JSON.stringify(payload).includes('privateValue'), false)
+})
+
+test('Node handler adapter rejects oversized bodies before constructing a Request', async (t) => {
+  const directory = await withTempDir(t)
+  const store = new AvatarStore(path.join(directory, 'state.json'), { logger: silentLogger() })
+  await store.load()
+  const api = createAvatarApi({ store, logger: silentLogger() })
+  const handler = createNodeRouteHandler(api.avatar.resource, silentLogger())
+  let res = new NodeResponse()
+  await handler(nodeRequest({
+    headers: { 'content-type': 'application/json', 'content-length': String(MAX_REQUEST_BYTES + 100) },
+  }), res)
+  assert.equal(res.statusCode, 413)
+  assert.equal(JSON.parse(res.text).error.code, 'file-too-large')
+  assert.equal(store.avatar, null)
+
+  res = new NodeResponse()
+  await handler(nodeRequest({
+    headers: { 'content-type': 'application/json' },
+    body: ['x'.repeat(2 * 1024 * 1024 + 1), 'y'.repeat(2 * 1024 * 1024 + 1)],
+  }), res)
+  assert.equal(res.statusCode, 413)
+  assert.equal(JSON.parse(res.text).error.code, 'file-too-large')
+  assert.equal(store.avatar, null)
+})
+
+test('Node handler adapter turns an unexpected resource throw into a JSON 500 without leaking details', async () => {
+  const handler = createNodeRouteHandler(async () => { throw new Error('sensitive local path') }, silentLogger())
+  const res = new NodeResponse()
+  await handler(nodeRequest({ method: 'POST', headers: { 'content-type': 'text/plain' } }), res)
+  assert.equal(res.statusCode, 500)
+  assert.equal(JSON.parse(res.text).error.code, 'storage-failed')
+  assert.equal(res.text.includes('sensitive'), false)
+})
